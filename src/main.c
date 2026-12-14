@@ -66,7 +66,22 @@ static void copy_name(char *out, size_t out_size, const char *name)
 {
 	if (out_size == 0)
 		return;
-	(void)snprintf(out, out_size, "%s", name);
+	const size_t length = strlen(name) < out_size - 1 ? strlen(name) : out_size - 1;
+	memcpy(out, name, length);
+	out[length] = '\0';
+}
+
+static bool join_path(char *out, size_t out_size, const char *directory, const char *name)
+{
+	const size_t directory_length = strlen(directory);
+	const size_t name_length = strlen(name);
+	if (directory_length + 1 + name_length + 1 > out_size)
+		return false;
+	memcpy(out, directory, directory_length);
+	out[directory_length] = '/';
+	memcpy(out + directory_length + 1, name, name_length);
+	out[directory_length + 1 + name_length] = '\0';
+	return true;
 }
 
 static int compare_entries(const void *left, const void *right)
@@ -155,7 +170,10 @@ static bool enter_selected(struct app_state *state)
 		return false;
 	const struct browser_entry *entry = &state->entries[state->selected];
 	char next_path[PATH_MAXIMUM];
-	(void)snprintf(next_path, sizeof next_path, "%s/%s", state->current_path, entry->name);
+	if (!join_path(next_path, sizeof next_path, state->current_path, entry->name)) {
+		set_message(state, "Path is too long");
+		return false;
+	}
 	if (entry->kind == ENTRY_FOLDER)
 		return load_directory(state, next_path, false);
 	state->playing = true;
