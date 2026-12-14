@@ -1,0 +1,64 @@
+name: Build XMusic 360 XEX
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: xmusic360-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build bison flex texinfo libgmp-dev libmpfr-dev libmpc-dev curl xz-utils patch python3 git
+
+      - name: Clone official XSDK
+        run: git clone --depth 1 https://github.com/xenosworks/xsdk.git third_party/xsdk
+
+      - name: Cache XSDK PowerPC toolchain
+        id: cache-toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/xsdk-gcc
+          key: xsdk-gcc-${{ runner.os }}-${{ hashFiles('third_party/xsdk/tools/toolchain/**') }}
+
+      - name: Build XSDK PowerPC toolchain
+        if: steps.cache-toolchain.outputs.cache-hit != 'true'
+        run: |
+          cd third_party/xsdk
+          find tools/toolchain -type f -exec sed -i 's|ftp\.gnu\.org|ftpmirror.gnu.org|g' {} +
+          bash tools/toolchain/build.sh
+
+      - name: Build XSDK runtime
+        run: make -C third_party/xsdk -j$(nproc)
+
+      - name: Configure XMusic 360
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$GITHUB_WORKSPACE/third_party/xsdk/cmake/xsdk.cmake" \
+            -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build XEX
+        run: cmake --build build -j$(nproc)
+
+      - name: Upload XEX
+        uses: actions/upload-artifact@v4
+        with:
+          name: xmusic360-xex
+          path: build/*.xex
+          if-no-files-found: error
