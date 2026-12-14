@@ -15,6 +15,7 @@
 #include "xsdk/splash.h"
 #include "xsdk/text.h"
 #include "xsdk/thread.h"
+#include "xsdk/xam.h"
 
 #define MINIMP3_IMPLEMENTATION
 #include "../third_party/minimp3/minimp3.h"
@@ -510,6 +511,9 @@ static void switch_root(struct app_state *state, int32_t delta)
 
 static void draw_screen(uint32_t width, uint32_t height, const struct app_state *state)
 {
+	// XAM owns the Guide surface. This is only a title UI hint; it never pauses
+	// or stops the audio feeder, and it does not attempt to draw into the Guide.
+	const bool guide_open = xsdk_system_ui_open();
 	xsdk_gpu_set_target(width, height);
 	xsdk_text_draw(48, 30, 2, 0xFF63D471, "XMUSIC 360");
 	xsdk_text_draw(48, 76, 1, 0xFFB8C0C8, "OFFLINE MUSIC PLAYER");
@@ -537,6 +541,8 @@ static void draw_screen(uint32_t width, uint32_t height, const struct app_state 
 	xsdk_text_draw(48, height - 94, 1, 0xFFB8C0C8, state->message);
 	xsdk_text_draw(48, height - 66, 1, playing ? 0xFF63D471 : 0xFFB8C0C8, playback);
 	xsdk_text_draw(48, height - 38, 1, 0xFF7F8B96, "A: play/pause  B: stop/back  D-pad: browse  Left/Right: drive");
+	if (guide_open)
+		xsdk_text_draw(48, 142, 1, 0xFF7F8B96, "GUIDE OPEN - AUDIO CONTINUES IN TITLE");
 }
 
 static bool read_any_controller(INPUT_STATE *input, uint32_t *slot)
