@@ -55,6 +55,20 @@ struct audio_player {
 	char requested_path[PATH_MAXIMUM];
 };
 
+// This memory is deliberately outside the feeder stack. The XSDK thread stack is
+// small, while minimp3 state plus compressed/decoded/resampling buffers are not.
+struct audio_work {
+	mp3dec_t decoder;
+	uint8_t compressed[MP3_INPUT_BYTES];
+	int16_t decoded[MINIMP3_MAX_SAMPLES_PER_FRAME];
+	int16_t source_left[RESAMPLE_BUFFER_SAMPLES];
+	int16_t source_right[RESAMPLE_BUFFER_SAMPLES];
+	float output[XSDK_AUDIO_FRAME_FLOATS];
+	uint32_t queued_frames;
+};
+
+static struct audio_work audio_work;
+
 struct app_state {
 	struct browser_entry entries[MAX_ENTRIES];
 	uint32_t entry_count;
@@ -185,7 +199,9 @@ static void find_initial_directory(struct app_state *state)
 static bool queue_audio_frame(float *frame, const struct audio_player *player)
 {
 	for (;;) {
-		if (player->stop_requested || player->paused || !player->has_file)
+		if (__atomic_load_n(&player->stop_requested, __ATOMIC_ACQUIRE) ||
+			__atomic_load_n(&player->paused, __ATOMIC_ACQUIRE) ||
+			!__atomic_load_n(&player->has_file, __ATOMIC_ACQUIRE))
 			return false;
 		float *destination = NULL;
 		const NTSTATUS status = xsdk_audio_next_frame(FEED_WAIT_MS, &destination);
@@ -195,6 +211,11 @@ static bool queue_audio_frame(float *frame, const struct audio_player *player)
 			return false;
 		memcpy(destination, frame, XSDK_AUDIO_FRAME_FLOATS * sizeof(float));
 		xsdk_audio_queue_frame();
+		if (__atomic_add_fetch(&audio_work.queued_frames, 1, __ATOMIC_RELAXED) == 1)
+			xsdk_log_write("xmusic360: first converted PCM frame queued");
+		// frames_ahead=1 and this yield keep the kernel audio worker scheduled;
+		// never spin and fill the small system queue.
+		(void)xsdk_thread_sleep(1);
 		return true;
 	}
 }
@@ -254,22 +275,18 @@ static uint32_t audio_feed(void *context)
 	struct audio_player *player = context;
 	uint32_t seen_generation = 0;
 	FILE *file = NULL;
-	mp3dec_t decoder;
 	mp3dec_frame_info_t info;
-	uint8_t compressed[MP3_INPUT_BYTES];
 	int compressed_bytes = 0;
 	bool end_of_file = false;
-	int16_t source_left[RESAMPLE_BUFFER_SAMPLES];
-	int16_t source_right[RESAMPLE_BUFFER_SAMPLES];
 	uint32_t source_count = 0;
 	double source_position = 0.0;
 	double source_step = 1.0;
-	int16_t decoded[MINIMP3_MAX_SAMPLES_PER_FRAME];
-	float output[XSDK_AUDIO_FRAME_FLOATS];
 	uint32_t output_count = 0;
+	uint32_t decoded_frames = 0;
+	struct audio_work *const work = &audio_work;
 
 	for (;;) {
-		if (player->stop_requested)
+		if (__atomic_load_n(&player->stop_requested, __ATOMIC_ACQUIRE))
 			break;
 		const uint32_t generation = __atomic_load_n(&player->generation, __ATOMIC_ACQUIRE);
 		if (generation != seen_generation) {
@@ -281,9 +298,9 @@ static uint32_t audio_feed(void *context)
 			source_count = 0;
 			source_position = 0.0;
 			output_count = 0;
-			mp3dec_init(&decoder);
+			mp3dec_init(&work->decoder);
 			seen_generation = generation;
-			if (player->has_file) {
+			if (__atomic_load_n(&player->has_file, __ATOMIC_ACQUIRE)) {
 				file = fopen(player->requested_path, "rb");
 				if (file == NULL)
 					xsdk_log_write("xmusic360: fopen failed for %s errno=%d", player->requested_path, errno);
@@ -291,12 +308,14 @@ static uint32_t audio_feed(void *context)
 					xsdk_log_write("xmusic360: decoding %s", player->requested_path);
 			}
 		}
-		if (file == NULL || player->paused || !player->has_file) {
+		if (file == NULL || __atomic_load_n(&player->paused, __ATOMIC_ACQUIRE) ||
+			!__atomic_load_n(&player->has_file, __ATOMIC_ACQUIRE)) {
 			(void)xsdk_thread_sleep(10);
 			continue;
 		}
-		while (compressed_bytes < (int)sizeof compressed && !end_of_file) {
-			const size_t read = fread(compressed + compressed_bytes, 1, sizeof compressed - (size_t)compressed_bytes, file);
+		while (compressed_bytes < (int)sizeof work->compressed && !end_of_file) {
+			const size_t read = fread(work->compressed + compressed_bytes, 1,
+				sizeof work->compressed - (size_t)compressed_bytes, file);
 			compressed_bytes += (int)read;
 			if (read == 0)
 				end_of_file = true;
@@ -304,39 +323,60 @@ static uint32_t audio_feed(void *context)
 		if (compressed_bytes == 0) {
 			fclose(file);
 			file = NULL;
-			player->has_file = false;
-			player->playing = false;
+			__atomic_store_n(&player->has_file, false, __ATOMIC_RELEASE);
+			__atomic_store_n(&player->playing, false, __ATOMIC_RELEASE);
 			continue;
 		}
-		const int samples = mp3dec_decode_frame(&decoder, compressed, compressed_bytes, decoded, &info);
+		memset(&info, 0, sizeof info);
+		const int samples = mp3dec_decode_frame(&work->decoder, work->compressed, compressed_bytes,
+			work->decoded, &info);
 		if (info.frame_bytes > 0 && info.frame_bytes <= compressed_bytes) {
-			memmove(compressed, compressed + info.frame_bytes, (size_t)(compressed_bytes - info.frame_bytes));
+			memmove(work->compressed, work->compressed + info.frame_bytes,
+				(size_t)(compressed_bytes - info.frame_bytes));
 			compressed_bytes -= info.frame_bytes;
 		}
 		if (samples <= 0) {
+			if (info.frame_bytes == 0 && compressed_bytes == (int)sizeof work->compressed) {
+				xsdk_log_write("xmusic360: minimp3 made no progress; dropping one byte");
+				memmove(work->compressed, work->compressed + 1, (size_t)(compressed_bytes - 1));
+				compressed_bytes--;
+			}
 			if (end_of_file && info.frame_bytes == 0) {
 				fclose(file);
 				file = NULL;
-				player->has_file = false;
-				player->playing = false;
+				__atomic_store_n(&player->has_file, false, __ATOMIC_RELEASE);
+				__atomic_store_n(&player->playing, false, __ATOMIC_RELEASE);
 			}
 			continue;
 		}
+		if (samples > MINIMP3_MAX_SAMPLES_PER_FRAME / 2 || info.channels < 1 || info.channels > 2 || info.hz <= 0) {
+			xsdk_log_write("xmusic360: invalid minimp3 frame samples=%d channels=%d hz=%d",
+				 samples, info.channels, info.hz);
+			fclose(file);
+			file = NULL;
+			__atomic_store_n(&player->has_file, false, __ATOMIC_RELEASE);
+			__atomic_store_n(&player->playing, false, __ATOMIC_RELEASE);
+			continue;
+		}
+		decoded_frames++;
+		if (decoded_frames == 1)
+			xsdk_log_write("xmusic360: minimp3 first frame decoded, hz=%d channels=%d samples=%d",
+				info.hz, info.channels, samples);
 		const uint32_t channels = info.channels == 1 ? 1U : 2U;
 		const double step = (double)info.hz / (double)XSDK_AUDIO_RATE_HZ;
 		if (step <= 0.0)
 			continue;
-		if (source_count + (uint32_t)samples >= RESAMPLE_BUFFER_SAMPLES)
+		if (source_count + (uint32_t)samples > RESAMPLE_BUFFER_SAMPLES)
 			continue;
 		for (int i = 0; i < samples; ++i) {
-			const int16_t left = decoded[i * channels];
-			source_left[source_count + (uint32_t)i] = left;
-			source_right[source_count + (uint32_t)i] = channels == 2 ? decoded[i * 2 + 1] : left;
+			const int16_t left = work->decoded[i * channels];
+			work->source_left[source_count + (uint32_t)i] = left;
+			work->source_right[source_count + (uint32_t)i] = channels == 2 ? work->decoded[i * 2 + 1] : left;
 		}
 		source_count += (uint32_t)samples;
 		source_step = step;
-		if (!resample_and_queue(player, source_left, source_right, &source_count, &source_position,
-			 source_step, output, &output_count))
+		if (!resample_and_queue(player, work->source_left, work->source_right, &source_count, &source_position,
+			 source_step, work->output, &output_count))
 			continue;
 	}
 	if (file != NULL)
@@ -347,31 +387,35 @@ static uint32_t audio_feed(void *context)
 static bool audio_start(struct audio_player *player, const char *path)
 {
 	(void)snprintf(player->requested_path, sizeof player->requested_path, "%s", path);
-	player->paused = false;
-	player->has_file = true;
-	player->playing = true;
+	__atomic_store_n(&audio_work.queued_frames, 0, __ATOMIC_RELAXED);
+	__atomic_store_n(&player->paused, false, __ATOMIC_RELEASE);
+	__atomic_store_n(&player->has_file, true, __ATOMIC_RELEASE);
+	__atomic_store_n(&player->playing, true, __ATOMIC_RELEASE);
 	__atomic_add_fetch(&player->generation, 1, __ATOMIC_RELEASE);
 	return true;
 }
 
 static void audio_toggle_pause(struct audio_player *player)
 {
-	if (player->has_file)
-		player->paused = !player->paused;
+	if (__atomic_load_n(&player->has_file, __ATOMIC_ACQUIRE)) {
+		const bool paused = __atomic_load_n(&player->paused, __ATOMIC_ACQUIRE);
+		__atomic_store_n(&player->paused, !paused, __ATOMIC_RELEASE);
+	}
 }
 
 static void audio_stop(struct audio_player *player)
 {
-	player->has_file = false;
-	player->paused = false;
-	player->playing = false;
+	__atomic_store_n(&player->has_file, false, __ATOMIC_RELEASE);
+	__atomic_store_n(&player->paused, false, __ATOMIC_RELEASE);
+	__atomic_store_n(&player->playing, false, __ATOMIC_RELEASE);
 	__atomic_add_fetch(&player->generation, 1, __ATOMIC_RELEASE);
 }
 
 static bool audio_init(struct audio_player *player)
 {
 	memset(player, 0, sizeof *player);
-	const NTSTATUS status = xsdk_audio_open(XSDK_AUDIO_FRAMES_AHEAD_DEFAULT);
+	// Keep only one frame ahead: the console audio system has a very small queue.
+	const NTSTATUS status = xsdk_audio_open(1);
 	if (!NT_SUCCESS(status)) {
 		xsdk_log_write("xmusic360: xsdk_audio_open failed: 0x%08X", (unsigned)status);
 		return false;
@@ -389,7 +433,7 @@ static void audio_close(struct audio_player *player)
 {
 	if (player->thread == 0)
 		return;
-	player->stop_requested = true;
+	__atomic_store_n(&player->stop_requested, true, __ATOMIC_RELEASE);
 	(void)xsdk_audio_close();
 	const int64_t timeout = -500000000;
 	const NTSTATUS joined = NtWaitForSingleObjectEx(player->thread, USER_MODE, 0, &timeout);
@@ -411,9 +455,14 @@ static bool enter_selected(struct app_state *state)
 	}
 	if (entry->kind == ENTRY_FOLDER)
 		return load_directory(state, next_path, false);
-	if (state->audio.has_file && strcmp(state->audio.requested_path, next_path) == 0) {
+	if (strcasecmp(strrchr(entry->name, '.') != NULL ? strrchr(entry->name, '.') : "", ".mp3") != 0) {
+		set_message(state, "WAV listing only; MP3 playback required");
+		return false;
+	}
+	if (__atomic_load_n(&state->audio.has_file, __ATOMIC_ACQUIRE) &&
+		strcmp(state->audio.requested_path, next_path) == 0) {
 		audio_toggle_pause(&state->audio);
-		set_message(state, state->audio.paused ? "Paused" : "Playing");
+		set_message(state, __atomic_load_n(&state->audio.paused, __ATOMIC_ACQUIRE) ? "Paused" : "Playing");
 	} else {
 		audio_start(&state->audio, next_path);
 		set_message(state, "Playing selected MP3");
@@ -482,9 +531,11 @@ static void draw_screen(uint32_t width, uint32_t height, const struct app_state 
 			xsdk_text_draw(72, 150 + row * 26, 1, index == state->selected ? 0xFF63D471 : 0xFFFFFFFF, line);
 		}
 	}
-	const char *playback = !state->audio.playing ? "READY" : (state->audio.paused ? "PAUSED" : "PLAYING MP3");
+	const bool playing = __atomic_load_n(&state->audio.playing, __ATOMIC_ACQUIRE);
+	const bool paused = __atomic_load_n(&state->audio.paused, __ATOMIC_ACQUIRE);
+	const char *playback = !playing ? "READY" : (paused ? "PAUSED" : "PLAYING MP3");
 	xsdk_text_draw(48, height - 94, 1, 0xFFB8C0C8, state->message);
-	xsdk_text_draw(48, height - 66, 1, state->audio.playing ? 0xFF63D471 : 0xFFB8C0C8, playback);
+	xsdk_text_draw(48, height - 66, 1, playing ? 0xFF63D471 : 0xFFB8C0C8, playback);
 	xsdk_text_draw(48, height - 38, 1, 0xFF7F8B96, "A: play/pause  B: stop/back  D-pad: browse  Left/Right: drive");
 }
 
@@ -510,7 +561,7 @@ static void handle_input(struct app_state *state, const INPUT_STATE *input, uint
 		return;
 	xsdk_log_write("xmusic360: controller slot %u buttons 0x%04X", (unsigned)slot, (unsigned)pressed);
 	if ((pressed & INPUT_GAMEPAD_BACK) != 0) {
-		if (state->audio.playing) {
+		if (__atomic_load_n(&state->audio.playing, __ATOMIC_ACQUIRE)) {
 			audio_stop(&state->audio);
 			set_message(state, "Stopped");
 		} else if (!go_parent(state)) {
