@@ -7,12 +7,17 @@
 #include <string.h>
 #include <strings.h>
 
+#include "xsdk/audio.h"
 #include "xsdk/gpu.h"
 #include "xsdk/kernel.h"
 #include "xsdk/log.h"
 #include "xsdk/present.h"
 #include "xsdk/splash.h"
 #include "xsdk/text.h"
+#include "xsdk/thread.h"
+
+#define MINIMP3_IMPLEMENTATION
+#include "../third_party/minimp3/minimp3.h"
 
 #define SPLASH_MS 1200
 #define FRAME_TIMEOUT_MS 5000
@@ -23,6 +28,10 @@
 #define PATH_MAXIMUM 256
 #define VISIBLE_ROWS 18
 #define ROOT_COUNT 10
+#define FEED_WAIT_MS 100
+#define FEEDER_STACK_BYTES (64 * 1024)
+#define MP3_INPUT_BYTES 16384
+#define RESAMPLE_BUFFER_SAMPLES 4096
 
 static const char *const ROOTS[ROOT_COUNT] = {
 	"hdd:/Music", "hdd:/", "usb:/Music", "usb:/", "usb0:/Music",
@@ -36,6 +45,16 @@ struct browser_entry {
 	enum entry_kind kind;
 };
 
+struct audio_player {
+	HANDLE thread;
+	volatile bool stop_requested;
+	volatile bool has_file;
+	volatile bool paused;
+	volatile bool playing;
+	volatile uint32_t generation;
+	char requested_path[PATH_MAXIMUM];
+};
+
 struct app_state {
 	struct browser_entry entries[MAX_ENTRIES];
 	uint32_t entry_count;
@@ -46,7 +65,7 @@ struct app_state {
 	char message[96];
 	uint16_t previous_buttons;
 	bool running;
-	bool playing;
+	struct audio_player audio;
 };
 
 static bool is_audio_file(const char *name)
@@ -66,7 +85,8 @@ static void copy_name(char *out, size_t out_size, const char *name)
 {
 	if (out_size == 0)
 		return;
-	const size_t length = strlen(name) < out_size - 1 ? strlen(name) : out_size - 1;
+	const size_t name_length = strlen(name);
+	const size_t length = name_length < out_size - 1 ? name_length : out_size - 1;
 	memcpy(out, name, length);
 	out[length] = '\0';
 }
@@ -97,9 +117,7 @@ static bool load_directory(struct app_state *state, const char *path, bool updat
 {
 	DIR *dir = opendir(path);
 	if (dir == NULL) {
-		char log_line[160];
-		(void)snprintf(log_line, sizeof log_line, "xmusic360: checked %s: errno=%d", path, errno);
-		xsdk_log_write("%s", log_line);
+		xsdk_log_write("xmusic360: checked %s: errno=%d", path, errno);
 		return false;
 	}
 
@@ -164,6 +182,223 @@ static void find_initial_directory(struct app_state *state)
 	}
 }
 
+static bool queue_audio_frame(float *frame, const struct audio_player *player)
+{
+	for (;;) {
+		if (player->stop_requested || player->paused || !player->has_file)
+			return false;
+		float *destination = NULL;
+		const NTSTATUS status = xsdk_audio_next_frame(FEED_WAIT_MS, &destination);
+		if (status == STATUS_IO_TIMEOUT)
+			continue;
+		if (!NT_SUCCESS(status))
+			return false;
+		memcpy(destination, frame, XSDK_AUDIO_FRAME_FLOATS * sizeof(float));
+		xsdk_audio_queue_frame();
+		return true;
+	}
+}
+
+static void consume_source(int16_t *left, int16_t *right, uint32_t *count, uint32_t amount)
+{
+	if (amount == 0)
+		return;
+	if (amount >= *count) {
+		*count = 0;
+		return;
+	}
+	memmove(left, left + amount, (*count - amount) * sizeof left[0]);
+	memmove(right, right + amount, (*count - amount) * sizeof right[0]);
+	*count -= amount;
+}
+
+static bool resample_and_queue(struct audio_player *player, int16_t *source_left, int16_t *source_right,
+	uint32_t *source_count, double *source_position, double source_step, float *output,
+	uint32_t *output_count)
+{
+	while (*source_count >= 2) {
+		if (*output_count == XSDK_AUDIO_FRAME_SAMPLES) {
+			if (!queue_audio_frame(output, player))
+				return false;
+			*output_count = 0;
+		}
+		const uint32_t index = (uint32_t)*source_position;
+		if (index + 1 >= *source_count)
+			break;
+		const double fraction = *source_position - (double)index;
+		const double left = (double)source_left[index] +
+			((double)source_left[index + 1] - (double)source_left[index]) * fraction;
+		const double right = (double)source_right[index] +
+			((double)source_right[index + 1] - (double)source_right[index]) * fraction;
+		const uint32_t sample = *output_count;
+		// XSDK expects native big-endian PowerPC floats in channel-major order.
+		output[XSDK_AUDIO_FRONT_LEFT * XSDK_AUDIO_FRAME_SAMPLES + sample] = (float)(left / 32768.0);
+		output[XSDK_AUDIO_FRONT_RIGHT * XSDK_AUDIO_FRAME_SAMPLES + sample] = (float)(right / 32768.0);
+		output[XSDK_AUDIO_CENTER * XSDK_AUDIO_FRAME_SAMPLES + sample] = 0.0f;
+		output[XSDK_AUDIO_LOW_FREQUENCY * XSDK_AUDIO_FRAME_SAMPLES + sample] = 0.0f;
+		output[XSDK_AUDIO_BACK_LEFT * XSDK_AUDIO_FRAME_SAMPLES + sample] = 0.0f;
+		output[XSDK_AUDIO_BACK_RIGHT * XSDK_AUDIO_FRAME_SAMPLES + sample] = 0.0f;
+		(*output_count)++;
+		*source_position += source_step;
+		const uint32_t consumed = (uint32_t)*source_position;
+		if (consumed > 0) {
+			consume_source(source_left, source_right, source_count, consumed);
+			*source_position -= consumed;
+		}
+	}
+	return true;
+}
+
+static uint32_t audio_feed(void *context)
+{
+	struct audio_player *player = context;
+	uint32_t seen_generation = 0;
+	FILE *file = NULL;
+	mp3dec_t decoder;
+	mp3dec_frame_info_t info;
+	uint8_t compressed[MP3_INPUT_BYTES];
+	int compressed_bytes = 0;
+	bool end_of_file = false;
+	int16_t source_left[RESAMPLE_BUFFER_SAMPLES];
+	int16_t source_right[RESAMPLE_BUFFER_SAMPLES];
+	uint32_t source_count = 0;
+	double source_position = 0.0;
+	double source_step = 1.0;
+	int16_t decoded[MINIMP3_MAX_SAMPLES_PER_FRAME];
+	float output[XSDK_AUDIO_FRAME_FLOATS];
+	uint32_t output_count = 0;
+
+	for (;;) {
+		if (player->stop_requested)
+			break;
+		const uint32_t generation = __atomic_load_n(&player->generation, __ATOMIC_ACQUIRE);
+		if (generation != seen_generation) {
+			if (file != NULL)
+				fclose(file);
+			file = NULL;
+			compressed_bytes = 0;
+			end_of_file = false;
+			source_count = 0;
+			source_position = 0.0;
+			output_count = 0;
+			mp3dec_init(&decoder);
+			seen_generation = generation;
+			if (player->has_file) {
+				file = fopen(player->requested_path, "rb");
+				if (file == NULL)
+					xsdk_log_write("xmusic360: fopen failed for %s errno=%d", player->requested_path, errno);
+				else
+					xsdk_log_write("xmusic360: decoding %s", player->requested_path);
+			}
+		}
+		if (file == NULL || player->paused || !player->has_file) {
+			(void)xsdk_thread_sleep(10);
+			continue;
+		}
+		while (compressed_bytes < (int)sizeof compressed && !end_of_file) {
+			const size_t read = fread(compressed + compressed_bytes, 1, sizeof compressed - (size_t)compressed_bytes, file);
+			compressed_bytes += (int)read;
+			if (read == 0)
+				end_of_file = true;
+		}
+		if (compressed_bytes == 0) {
+			fclose(file);
+			file = NULL;
+			player->has_file = false;
+			player->playing = false;
+			continue;
+		}
+		const int samples = mp3dec_decode_frame(&decoder, compressed, compressed_bytes, decoded, &info);
+		if (info.frame_bytes > 0 && info.frame_bytes <= compressed_bytes) {
+			memmove(compressed, compressed + info.frame_bytes, (size_t)(compressed_bytes - info.frame_bytes));
+			compressed_bytes -= info.frame_bytes;
+		}
+		if (samples <= 0) {
+			if (end_of_file && info.frame_bytes == 0) {
+				fclose(file);
+				file = NULL;
+				player->has_file = false;
+				player->playing = false;
+			}
+			continue;
+		}
+		const uint32_t channels = info.channels == 1 ? 1U : 2U;
+		const double step = (double)info.hz / (double)XSDK_AUDIO_RATE_HZ;
+		if (step <= 0.0)
+			continue;
+		if (source_count + (uint32_t)samples >= RESAMPLE_BUFFER_SAMPLES)
+			continue;
+		for (int i = 0; i < samples; ++i) {
+			const int16_t left = decoded[i * channels];
+			source_left[source_count + (uint32_t)i] = left;
+			source_right[source_count + (uint32_t)i] = channels == 2 ? decoded[i * 2 + 1] : left;
+		}
+		source_count += (uint32_t)samples;
+		source_step = step;
+		if (!resample_and_queue(player, source_left, source_right, &source_count, &source_position,
+			 source_step, output, &output_count))
+			continue;
+	}
+	if (file != NULL)
+		fclose(file);
+	return 0;
+}
+
+static bool audio_start(struct audio_player *player, const char *path)
+{
+	(void)snprintf(player->requested_path, sizeof player->requested_path, "%s", path);
+	player->paused = false;
+	player->has_file = true;
+	player->playing = true;
+	__atomic_add_fetch(&player->generation, 1, __ATOMIC_RELEASE);
+	return true;
+}
+
+static void audio_toggle_pause(struct audio_player *player)
+{
+	if (player->has_file)
+		player->paused = !player->paused;
+}
+
+static void audio_stop(struct audio_player *player)
+{
+	player->has_file = false;
+	player->paused = false;
+	player->playing = false;
+	__atomic_add_fetch(&player->generation, 1, __ATOMIC_RELEASE);
+}
+
+static bool audio_init(struct audio_player *player)
+{
+	memset(player, 0, sizeof *player);
+	const NTSTATUS status = xsdk_audio_open(XSDK_AUDIO_FRAMES_AHEAD_DEFAULT);
+	if (!NT_SUCCESS(status)) {
+		xsdk_log_write("xmusic360: xsdk_audio_open failed: 0x%08X", (unsigned)status);
+		return false;
+	}
+	const NTSTATUS thread_status = xsdk_thread_create(&player->thread, FEEDER_STACK_BYTES, audio_feed, player);
+	if (!NT_SUCCESS(thread_status)) {
+		xsdk_log_write("xmusic360: audio feeder create failed: 0x%08X", (unsigned)thread_status);
+		(void)xsdk_audio_close();
+		return false;
+	}
+	return true;
+}
+
+static void audio_close(struct audio_player *player)
+{
+	if (player->thread == 0)
+		return;
+	player->stop_requested = true;
+	(void)xsdk_audio_close();
+	const int64_t timeout = -500000000;
+	const NTSTATUS joined = NtWaitForSingleObjectEx(player->thread, USER_MODE, 0, &timeout);
+	if (joined != STATUS_SUCCESS)
+		xsdk_log_write("xmusic360: audio feeder did not end: 0x%08X", (unsigned)joined);
+	(void)NtClose(player->thread);
+	player->thread = 0;
+}
+
 static bool enter_selected(struct app_state *state)
 {
 	if (state->selected >= state->entry_count)
@@ -176,9 +411,13 @@ static bool enter_selected(struct app_state *state)
 	}
 	if (entry->kind == ENTRY_FOLDER)
 		return load_directory(state, next_path, false);
-	state->playing = true;
-	(void)snprintf(state->message, sizeof state->message, "Selected %s", entry->name);
-	xsdk_log_write("xmusic360: selected audio %s", next_path);
+	if (state->audio.has_file && strcmp(state->audio.requested_path, next_path) == 0) {
+		audio_toggle_pause(&state->audio);
+		set_message(state, state->audio.paused ? "Paused" : "Playing");
+	} else {
+		audio_start(&state->audio, next_path);
+		set_message(state, "Playing selected MP3");
+	}
 	return true;
 }
 
@@ -243,10 +482,10 @@ static void draw_screen(uint32_t width, uint32_t height, const struct app_state 
 			xsdk_text_draw(72, 150 + row * 26, 1, index == state->selected ? 0xFF63D471 : 0xFFFFFFFF, line);
 		}
 	}
+	const char *playback = !state->audio.playing ? "READY" : (state->audio.paused ? "PAUSED" : "PLAYING MP3");
 	xsdk_text_draw(48, height - 94, 1, 0xFFB8C0C8, state->message);
-	xsdk_text_draw(48, height - 66, 1, state->playing ? 0xFF63D471 : 0xFFB8C0C8,
-		state->playing ? "SELECTED (audio decoder is next)" : "READY");
-	xsdk_text_draw(48, height - 38, 1, 0xFF7F8B96, "A: open/select  B: back  D-pad: browse  Left/Right: drive");
+	xsdk_text_draw(48, height - 66, 1, state->audio.playing ? 0xFF63D471 : 0xFFB8C0C8, playback);
+	xsdk_text_draw(48, height - 38, 1, 0xFF7F8B96, "A: play/pause  B: stop/back  D-pad: browse  Left/Right: drive");
 }
 
 static bool read_any_controller(INPUT_STATE *input, uint32_t *slot)
@@ -271,8 +510,12 @@ static void handle_input(struct app_state *state, const INPUT_STATE *input, uint
 		return;
 	xsdk_log_write("xmusic360: controller slot %u buttons 0x%04X", (unsigned)slot, (unsigned)pressed);
 	if ((pressed & INPUT_GAMEPAD_BACK) != 0) {
-		if (!go_parent(state))
+		if (state->audio.playing) {
+			audio_stop(&state->audio);
+			set_message(state, "Stopped");
+		} else if (!go_parent(state)) {
 			state->running = false;
+		}
 		return;
 	}
 	if ((pressed & INPUT_GAMEPAD_DPAD_UP) != 0)
@@ -331,7 +574,10 @@ int main(void)
 	}
 	struct app_state state = { .running = true };
 	find_initial_directory(&state);
+	if (!audio_init(&state.audio))
+		set_message(&state, "Audio unavailable; browser still ready");
 	run(width, height, &state);
+	audio_close(&state.audio);
 	xsdk_present_close();
 	xsdk_text_close();
 	status = xsdk_gpu_close();
