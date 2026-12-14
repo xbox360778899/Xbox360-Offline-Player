@@ -1,7 +1,9 @@
 #include <dirent.h>
+#include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 
@@ -16,24 +18,38 @@
 #define FRAME_TIMEOUT_MS 5000
 #define DISPLAY_BUFFERS 2
 #define SWAP_INTERVAL 1
-#define MAX_TRACKS 128
-#define TITLE_MAX 64
+#define MAX_ENTRIES 128
+#define NAME_MAXIMUM 64
+#define PATH_MAXIMUM 256
+#define VISIBLE_ROWS 18
+#define ROOT_COUNT 10
 
-struct track {
-	char title[TITLE_MAX];
-	char path[256];
+static const char *const ROOTS[ROOT_COUNT] = {
+	"hdd:/Music", "hdd:/", "usb:/Music", "usb:/", "usb0:/Music",
+	"usb0:/", "usb1:/Music", "usb1:/", "usb2:/Music", "usb2:/"
+};
+
+enum entry_kind { ENTRY_FOLDER, ENTRY_AUDIO };
+
+struct browser_entry {
+	char name[NAME_MAXIMUM];
+	enum entry_kind kind;
 };
 
 struct app_state {
-	struct track tracks[MAX_TRACKS];
-	uint32_t track_count;
+	struct browser_entry entries[MAX_ENTRIES];
+	uint32_t entry_count;
 	uint32_t selected;
 	uint32_t scroll;
+	uint32_t root_index;
+	char current_path[PATH_MAXIMUM];
+	char message[96];
+	uint16_t previous_buttons;
 	bool running;
 	bool playing;
 };
 
-static bool has_audio_extension(const char *name)
+static bool is_audio_file(const char *name)
 {
 	const char *dot = strrchr(name, '.');
 	if (dot == NULL)
@@ -41,107 +57,227 @@ static bool has_audio_extension(const char *name)
 	return strcasecmp(dot, ".mp3") == 0 || strcasecmp(dot, ".wav") == 0;
 }
 
-static void copy_title(char *out, size_t out_size, const char *name)
+static void set_message(struct app_state *state, const char *message)
 {
-	const char *dot = strrchr(name, '.');
-	size_t length = dot != NULL ? (size_t)(dot - name) : strlen(name);
-	if (length >= out_size)
-		length = out_size - 1;
-	memcpy(out, name, length);
-	out[length] = '\0';
+	(void)snprintf(state->message, sizeof state->message, "%s", message);
 }
 
-static void scan_music(struct app_state *state, const char *directory)
+static void copy_name(char *out, size_t out_size, const char *name)
 {
-	DIR *dir = opendir(directory);
-	if (dir == NULL) {
-		xsdk_log_write("xmusic360: unable to open %s", directory);
+	if (out_size == 0)
 		return;
+	(void)snprintf(out, out_size, "%s", name);
+}
+
+static int compare_entries(const void *left, const void *right)
+{
+	const struct browser_entry *a = left;
+	const struct browser_entry *b = right;
+	if (a->kind != b->kind)
+		return a->kind == ENTRY_FOLDER ? -1 : 1;
+	return strcasecmp(a->name, b->name);
+}
+
+static bool load_directory(struct app_state *state, const char *path, bool update_root)
+{
+	DIR *dir = opendir(path);
+	if (dir == NULL) {
+		char log_line[160];
+		(void)snprintf(log_line, sizeof log_line, "xmusic360: checked %s: errno=%d", path, errno);
+		xsdk_log_write("%s", log_line);
+		return false;
 	}
 
+	struct browser_entry loaded[MAX_ENTRIES];
+	uint32_t count = 0;
 	struct dirent *entry;
-	while (state->track_count < MAX_TRACKS && (entry = readdir(dir)) != NULL) {
-		if (entry->d_name[0] == '.' || !has_audio_extension(entry->d_name))
+	while (count < MAX_ENTRIES && (entry = readdir(dir)) != NULL) {
+		if (entry->d_name[0] == '.' || (entry->d_type != DT_DIR && !is_audio_file(entry->d_name)))
 			continue;
-
-		struct track *track = &state->tracks[state->track_count++];
-		copy_title(track->title, sizeof track->title, entry->d_name);
-		(void)snprintf(track->path, sizeof track->path, "%s/%s", directory, entry->d_name);
+		copy_name(loaded[count].name, sizeof loaded[count].name, entry->d_name);
+		loaded[count].kind = entry->d_type == DT_DIR ? ENTRY_FOLDER : ENTRY_AUDIO;
+		count++;
 	}
 	closedir(dir);
-	xsdk_log_write("xmusic360: found %u local tracks in %s", (unsigned)state->track_count, directory);
-}
 
-static void draw_screen(uint32_t width, uint32_t height, const struct app_state *state)
-{
-	(void)width;
-	(void)height;
-	xsdk_gpu_set_target(width, height);
-	xsdk_text_draw(48, 36, 2, 0xFF63D471, "XMUSIC 360");
-	xsdk_text_draw(48, 84, 1, 0xFFB8C0C8, "OFFLINE MUSIC PLAYER");
-	xsdk_text_draw(48, 132, 1, 0xFF7F8B96, "HDD:/MUSIC  |  USB MUSIC FOLDERS");
-
-	if (state->track_count == 0) {
-		xsdk_text_draw(72, 220, 1, 0xFFFFFFFF, "No MP3 or WAV files found.");
-		xsdk_text_draw(72, 258, 1, 0xFFB8C0C8, "Create hdd:/Music or connect a USB music folder.");
-	} else {
-		const uint32_t visible = 18;
-		for (uint32_t row = 0; row < visible; ++row) {
-			const uint32_t index = state->scroll + row;
-			if (index >= state->track_count)
+	if (update_root) {
+		for (uint32_t i = 0; i < ROOT_COUNT; ++i) {
+			if (strcasecmp(path, ROOTS[i]) == 0) {
+				state->root_index = i;
 				break;
-			const uint32_t colour = index == state->selected ? 0xFF63D471 : 0xFFFFFFFF;
-			char line[96];
-			(void)snprintf(line, sizeof line, "%c %02u  %s", index == state->selected ? '>' : ' ',
-				(unsigned)(index + 1), state->tracks[index].title);
-			xsdk_text_draw(72, 190 + row * 26, 1, colour, line);
+			}
 		}
 	}
+	(void)snprintf(state->current_path, sizeof state->current_path, "%s", path);
+	memcpy(state->entries, loaded, count * sizeof loaded[0]);
+	state->entry_count = count;
+	state->selected = 0;
+	state->scroll = 0;
+	(void)snprintf(state->message, sizeof state->message, "Checked %s: %u entries", path, (unsigned)count);
+	xsdk_log_write("xmusic360: checked %s: opened, %u entries", path, (unsigned)count);
+	qsort(state->entries, state->entry_count, sizeof state->entries[0], compare_entries);
+	return true;
+}
 
-	const char *status = state->playing ? "PLAYING  (decoder milestone pending)" : "READY";
-	xsdk_text_draw(48, height - 76, 1, 0xFFB8C0C8, status);
-	xsdk_text_draw(48, height - 48, 1, 0xFF7F8B96, "A: select    B: back    D-pad: browse");
+static void find_initial_directory(struct app_state *state)
+{
+	bool chosen = false;
+	for (uint32_t i = 0; i < ROOT_COUNT; ++i) {
+		DIR *dir = opendir(ROOTS[i]);
+		if (dir == NULL) {
+			xsdk_log_write("xmusic360: checked %s: errno=%d", ROOTS[i], errno);
+			continue;
+		}
+		bool has_entries = false;
+		struct dirent *entry;
+		while ((entry = readdir(dir)) != NULL) {
+			if (entry->d_name[0] != '.' && (entry->d_type == DT_DIR || is_audio_file(entry->d_name))) {
+				has_entries = true;
+				break;
+			}
+		}
+		closedir(dir);
+		xsdk_log_write("xmusic360: checked %s: opened, usable=%s", ROOTS[i], has_entries ? "yes" : "no");
+		if (!chosen && has_entries) {
+			(void)load_directory(state, ROOTS[i], true);
+			chosen = true;
+		}
+	}
+	if (!chosen) {
+		(void)snprintf(state->current_path, sizeof state->current_path, "%s", ROOTS[0]);
+		set_message(state, "No folders or MP3/WAV files found; see log");
+	}
+}
+
+static bool enter_selected(struct app_state *state)
+{
+	if (state->selected >= state->entry_count)
+		return false;
+	const struct browser_entry *entry = &state->entries[state->selected];
+	char next_path[PATH_MAXIMUM];
+	(void)snprintf(next_path, sizeof next_path, "%s/%s", state->current_path, entry->name);
+	if (entry->kind == ENTRY_FOLDER)
+		return load_directory(state, next_path, false);
+	state->playing = true;
+	(void)snprintf(state->message, sizeof state->message, "Selected %s", entry->name);
+	xsdk_log_write("xmusic360: selected audio %s", next_path);
+	return true;
+}
+
+static bool go_parent(struct app_state *state)
+{
+	char parent[PATH_MAXIMUM];
+	(void)snprintf(parent, sizeof parent, "%s", state->current_path);
+	char *slash = strrchr(parent, '/');
+	const char *colon = strchr(parent, ':');
+	if (slash == NULL || colon == NULL || slash == colon + 1)
+		return false;
+	*slash = '\0';
+	return load_directory(state, parent, false);
 }
 
 static void move_selection(struct app_state *state, int32_t delta)
 {
-	if (state->track_count == 0)
+	if (state->entry_count == 0)
 		return;
 	int32_t next = (int32_t)state->selected + delta;
 	if (next < 0)
 		next = 0;
-	if ((uint32_t)next >= state->track_count)
-		next = (int32_t)state->track_count - 1;
+	if ((uint32_t)next >= state->entry_count)
+		next = (int32_t)state->entry_count - 1;
 	state->selected = (uint32_t)next;
 	if (state->selected < state->scroll)
 		state->scroll = state->selected;
-	if (state->selected >= state->scroll + 18)
-		state->scroll = state->selected - 17;
+	if (state->selected >= state->scroll + VISIBLE_ROWS)
+		state->scroll = state->selected - VISIBLE_ROWS + 1;
 }
 
-static void handle_input(struct app_state *state, const INPUT_STATE *input)
+static void switch_root(struct app_state *state, int32_t delta)
+{
+	int32_t next = (int32_t)state->root_index + delta;
+	if (next < 0)
+		next = ROOT_COUNT - 1;
+	if (next >= ROOT_COUNT)
+		next = 0;
+	(void)load_directory(state, ROOTS[next], true);
+}
+
+static void draw_screen(uint32_t width, uint32_t height, const struct app_state *state)
+{
+	xsdk_gpu_set_target(width, height);
+	xsdk_text_draw(48, 30, 2, 0xFF63D471, "XMUSIC 360");
+	xsdk_text_draw(48, 76, 1, 0xFFB8C0C8, "OFFLINE MUSIC PLAYER");
+	xsdk_text_draw(48, 112, 1, 0xFF7F8B96, state->current_path);
+	if (state->entry_count == 0) {
+		xsdk_text_draw(72, 220, 1, 0xFFFFFFFF, "No folders or MP3/WAV files found.");
+		xsdk_text_draw(72, 258, 1, 0xFFB8C0C8, "USB paths checked; see the XMusic log for errno values.");
+	} else {
+		for (uint32_t row = 0; row < VISIBLE_ROWS; ++row) {
+			const uint32_t index = state->scroll + row;
+			if (index >= state->entry_count)
+				break;
+			char line[104];
+			const struct browser_entry *entry = &state->entries[index];
+			const char marker = index == state->selected ? '>' : ' ';
+			const char kind = entry->kind == ENTRY_FOLDER ? '[' : ' ';
+			(void)snprintf(line, sizeof line, "%c %c %-2u %s%s", marker, kind, (unsigned)(index + 1),
+				entry->name, entry->kind == ENTRY_FOLDER ? "]" : "");
+			xsdk_text_draw(72, 150 + row * 26, 1, index == state->selected ? 0xFF63D471 : 0xFFFFFFFF, line);
+		}
+	}
+	xsdk_text_draw(48, height - 94, 1, 0xFFB8C0C8, state->message);
+	xsdk_text_draw(48, height - 66, 1, state->playing ? 0xFF63D471 : 0xFFB8C0C8,
+		state->playing ? "SELECTED (audio decoder is next)" : "READY");
+	xsdk_text_draw(48, height - 38, 1, 0xFF7F8B96, "A: open/select  B: back  D-pad: browse  Left/Right: drive");
+}
+
+static bool read_any_controller(INPUT_STATE *input, uint32_t *slot)
+{
+	for (uint32_t user = 0; user < 4; ++user) {
+		INPUT_STATE candidate = { 0 };
+		if (XamInputGetState(user, 0, &candidate) == ERROR_SUCCESS) {
+			*input = candidate;
+			*slot = user;
+			return true;
+		}
+	}
+	return false;
+}
+
+static void handle_input(struct app_state *state, const INPUT_STATE *input, uint32_t slot)
 {
 	const uint16_t buttons = input->gamepad.buttons;
-	if ((buttons & INPUT_GAMEPAD_BACK) != 0) {
-		state->running = false;
+	const uint16_t pressed = buttons & (uint16_t)~state->previous_buttons;
+	state->previous_buttons = buttons;
+	if (pressed == 0)
+		return;
+	xsdk_log_write("xmusic360: controller slot %u buttons 0x%04X", (unsigned)slot, (unsigned)pressed);
+	if ((pressed & INPUT_GAMEPAD_BACK) != 0) {
+		if (!go_parent(state))
+			state->running = false;
 		return;
 	}
-	if ((buttons & INPUT_GAMEPAD_DPAD_UP) != 0)
+	if ((pressed & INPUT_GAMEPAD_DPAD_UP) != 0)
 		move_selection(state, -1);
-	if ((buttons & INPUT_GAMEPAD_DPAD_DOWN) != 0)
+	if ((pressed & INPUT_GAMEPAD_DPAD_DOWN) != 0)
 		move_selection(state, 1);
-	if ((buttons & INPUT_GAMEPAD_A) != 0 && state->track_count != 0) {
-		state->playing = true;
-		xsdk_log_write("xmusic360: selected %s", state->tracks[state->selected].path);
-	}
+	if ((pressed & INPUT_GAMEPAD_DPAD_LEFT) != 0)
+		switch_root(state, -1);
+	if ((pressed & INPUT_GAMEPAD_DPAD_RIGHT) != 0)
+		switch_root(state, 1);
+	if ((pressed & INPUT_GAMEPAD_A) != 0)
+		(void)enter_selected(state);
 }
 
 static void run(uint32_t width, uint32_t height, struct app_state *state)
 {
 	while (state->running) {
 		INPUT_STATE input = { 0 };
-		if (XamInputGetState(0, 0, &input) == ERROR_SUCCESS)
-			handle_input(state, &input);
+		uint32_t slot = 0;
+		if (read_any_controller(&input, &slot))
+			handle_input(state, &input, slot);
+		else
+			state->previous_buttons = 0;
 
 		uint32_t address = 0;
 		const NTSTATUS status = xsdk_present_begin(&address, FRAME_TIMEOUT_MS);
@@ -159,7 +295,6 @@ int main(void)
 {
 	xsdk_log_write("xmusic360: starting XMusic 360");
 	(void)xsdk_splash_show(SPLASH_MS);
-
 	NTSTATUS status = xsdk_gpu_open();
 	if (!NT_SUCCESS(status))
 		return 1;
@@ -168,7 +303,6 @@ int main(void)
 		xsdk_gpu_close();
 		return 1;
 	}
-
 	uint32_t width = 0;
 	uint32_t height = 0;
 	status = xsdk_present_open(XSDK_DISPLAY_720P, DISPLAY_BUFFERS, SWAP_INTERVAL, &width, &height);
@@ -177,13 +311,9 @@ int main(void)
 		xsdk_gpu_close();
 		return 1;
 	}
-
 	struct app_state state = { .running = true };
-	scan_music(&state, "hdd:/Music");
-	if (state.track_count == 0)
-		scan_music(&state, "usb:/Music");
+	find_initial_directory(&state);
 	run(width, height, &state);
-
 	xsdk_present_close();
 	xsdk_text_close();
 	status = xsdk_gpu_close();
