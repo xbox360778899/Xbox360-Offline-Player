@@ -12,6 +12,7 @@
 #include "xsdk/kernel.h"
 #include "xsdk/log.h"
 #include "xsdk/present.h"
+#include "xsdk/shader.h"
 #include "xsdk/splash.h"
 #include "xsdk/text.h"
 #include "xsdk/thread.h"
@@ -19,6 +20,7 @@
 
 #define MINIMP3_IMPLEMENTATION
 #include "../third_party/minimp3/minimp3.h"
+#include "xmusic360_shaders.h"
 
 #define SPLASH_MS 1200
 #define FRAME_TIMEOUT_MS 5000
@@ -33,6 +35,9 @@
 #define FEEDER_STACK_BYTES (64 * 1024)
 #define MP3_INPUT_BYTES 16384
 #define RESAMPLE_BUFFER_SAMPLES 4096
+#define UI_VERTEX_FLOATS 6
+#define UI_RECT_VERTEX_COUNT 6
+#define UI_RECT_BYTES (UI_VERTEX_FLOATS * UI_RECT_VERTEX_COUNT * sizeof(float))
 
 static const char *const ROOTS[ROOT_COUNT] = {
 	"hdd:/Music", "hdd:/", "usb:/Music", "usb:/", "usb0:/Music",
@@ -70,11 +75,81 @@ struct audio_work {
 
 static struct audio_work audio_work;
 
+struct ui_renderer {
+	XsdkShader vertex;
+	XsdkShader pixel;
+	volatile uint32_t *vertices;
+};
+
+static const XsdkVertexElement ui_layout[] = {
+	{ .usage = XSDK_USAGE_POSITION, .format = XSDK_VERTEX_FLOAT2, .offset_bytes = 0 },
+	{ .usage = XSDK_USAGE_COLOR, .format = XSDK_VERTEX_FLOAT4, .offset_bytes = 8 },
+};
+
+static bool ui_init(struct ui_renderer *ui)
+{
+	memset(ui, 0, sizeof *ui);
+	ui->vertex.microcode = NULL;
+	ui->pixel.microcode = NULL;
+	NTSTATUS status = xsdk_shader_load(&ui->vertex, ui_vert.container, ui_vert.container_bytes);
+	if (NT_SUCCESS(status))
+		status = xsdk_shader_load(&ui->pixel, ui_frag.container, ui_frag.container_bytes);
+	if (NT_SUCCESS(status))
+		status = xsdk_shader_set_vertex_layout(&ui->vertex, ui_layout,
+			sizeof ui_layout / sizeof ui_layout[0], (const uint32_t[]){ UI_VERTEX_FLOATS * sizeof(float) });
+	if (!NT_SUCCESS(status)) {
+		xsdk_log_write("xmusic360: UI shader load failed: 0x%08X", (unsigned)status);
+		return false;
+	}
+	ui->vertices = xsdk_gpu_alloc(UI_RECT_BYTES);
+	if (ui->vertices == NULL) {
+		xsdk_log_write("xmusic360: UI vertex allocation failed");
+		xsdk_shader_free(&ui->pixel);
+		xsdk_shader_free(&ui->vertex);
+		return false;
+	}
+	return true;
+}
+
+static void ui_close(struct ui_renderer *ui)
+{
+	if (ui->vertices != NULL)
+		xsdk_gpu_free(ui->vertices);
+	xsdk_shader_free(&ui->pixel);
+	xsdk_shader_free(&ui->vertex);
+	memset(ui, 0, sizeof *ui);
+}
+
+static void ui_rect(struct ui_renderer *ui, float x, float y, float width, float height,
+	float red, float green, float blue, float alpha, uint32_t screen_width, uint32_t screen_height)
+{
+	const float left = x * 2.0f / (float)screen_width - 1.0f;
+	const float right = (x + width) * 2.0f / (float)screen_width - 1.0f;
+	const float top = 1.0f - y * 2.0f / (float)screen_height;
+	const float bottom = 1.0f - (y + height) * 2.0f / (float)screen_height;
+	const float vertices[UI_RECT_VERTEX_COUNT][UI_VERTEX_FLOATS] = {
+		{ left, top, red, green, blue, alpha }, { right, top, red, green, blue, alpha },
+		{ left, bottom, red, green, blue, alpha }, { right, top, red, green, blue, alpha },
+		{ right, bottom, red, green, blue, alpha }, { left, bottom, red, green, blue, alpha },
+	};
+	uint32_t words[UI_RECT_BYTES / sizeof(uint32_t)];
+	memcpy(words, vertices, sizeof vertices);
+	for (uint32_t i = 0; i < sizeof words / sizeof words[0]; ++i)
+		ui->vertices[i] = words[i];
+	xsdk_gpu_invalidate(xsdk_gpu_address(ui->vertices), UI_RECT_BYTES);
+	xsdk_gpu_set_shaders(&ui->vertex, &ui->pixel);
+	xsdk_built_shader_set_literals(&ui_vert);
+	xsdk_built_shader_set_literals(&ui_frag);
+	xsdk_gpu_set_vertices(0, xsdk_gpu_address(ui->vertices), UI_RECT_BYTES);
+	xsdk_gpu_draw(XSDK_PRIMITIVE_TRIANGLE_LIST, UI_RECT_VERTEX_COUNT);
+}
+
 struct app_state {
 	struct browser_entry entries[MAX_ENTRIES];
 	uint32_t entry_count;
 	uint32_t selected;
 	uint32_t scroll;
+	uint32_t focus;
 	uint32_t root_index;
 	char current_path[PATH_MAXIMUM];
 	char message[96];
@@ -509,18 +584,39 @@ static void switch_root(struct app_state *state, int32_t delta)
 	(void)load_directory(state, ROOTS[next], true);
 }
 
-static void draw_screen(uint32_t width, uint32_t height, const struct app_state *state)
+static void draw_screen(struct ui_renderer *ui, uint32_t width, uint32_t height, const struct app_state *state)
 {
 	// XAM owns the Guide surface. This is only a title UI hint; it never pauses
 	// or stops the audio feeder, and it does not attempt to draw into the Guide.
 	const bool guide_open = xsdk_system_ui_open();
+	const bool playing = __atomic_load_n(&state->audio.playing, __ATOMIC_ACQUIRE);
 	xsdk_gpu_set_target(width, height);
+	if (ui->vertices != NULL) {
+	ui_rect(ui, 0, 0, 300, 640, 0.07f, 0.07f, 0.08f, 1.0f, width, height);
+	ui_rect(ui, 300, 0, 980, 60, 0.095f, 0.095f, 0.105f, 1.0f, width, height);
+	ui_rect(ui, 0, 640, 1280, 80, 0.095f, 0.095f, 0.105f, 1.0f, width, height);
+	ui_rect(ui, 332, 14, 430, 32, 0.14f, 0.14f, 0.15f, 1.0f, width, height);
+	ui_rect(ui, 48, 130, 4, 32, 0.39f, 0.83f, 0.44f, 1.0f, width, height);
+	ui_rect(ui, 338, 604, 740, 6, 0.18f, 0.18f, 0.19f, 1.0f, width, height);
+	ui_rect(ui, 338, 604, playing ? 260 : 0, 6, 0.39f, 0.83f, 0.44f, 1.0f, width, height);
+	ui_rect(ui, 24, 654, 56, 52, 0.16f, 0.16f, 0.17f, 1.0f, width, height);
+	}
 	xsdk_text_draw(48, 30, 2, 0xFF63D471, "XMUSIC 360");
-	xsdk_text_draw(48, 76, 1, 0xFFB8C0C8, "OFFLINE MUSIC PLAYER");
-	xsdk_text_draw(48, 112, 1, 0xFF7F8B96, state->current_path);
+	xsdk_text_draw(48, 82, 1, 0xFFB8C0C8, "HOME");
+	xsdk_text_draw(48, 122, 1, 0xFFB8C0C8, "LIBRARY");
+	xsdk_text_draw(48, 162, 1, 0xFFB8C0C8, "PLAYLISTS");
+	xsdk_text_draw(48, 222, 1, 0xFF7F8B96, "FOLDERS");
+	xsdk_text_draw(48, 252, 1, 0xFFB8C0C8, "hdd:/Music");
+	xsdk_text_draw(48, 282, 1, 0xFFB8C0C8, "usb:/Music");
+	xsdk_text_draw(48, 312, 1, 0xFFB8C0C8, "usb0:/");
+	xsdk_text_draw(48, 352, 1, 0xFF7F8B96, "LOCAL FILES");
+	xsdk_text_draw(332, 22, 1, 0xFF7F8B96, "Search");
+	xsdk_text_draw(1100, 22, 1, 0xFFB8C0C8, "XMusic 360");
+	xsdk_text_draw(340, 82, 1, 0xFFB8C0C8, "LIBRARY");
+	xsdk_text_draw(340, 112, 1, 0xFF7F8B96, state->current_path);
 	if (state->entry_count == 0) {
-		xsdk_text_draw(72, 220, 1, 0xFFFFFFFF, "No folders or MP3/WAV files found.");
-		xsdk_text_draw(72, 258, 1, 0xFFB8C0C8, "USB paths checked; see the XMusic log for errno values.");
+		xsdk_text_draw(340, 220, 1, 0xFFFFFFFF, "No folders or MP3/WAV files found.");
+		xsdk_text_draw(340, 258, 1, 0xFFB8C0C8, "USB paths checked; see the XMusic log for errno values.");
 	} else {
 		for (uint32_t row = 0; row < VISIBLE_ROWS; ++row) {
 			const uint32_t index = state->scroll + row;
@@ -532,15 +628,16 @@ static void draw_screen(uint32_t width, uint32_t height, const struct app_state 
 			const char kind = entry->kind == ENTRY_FOLDER ? '[' : ' ';
 			(void)snprintf(line, sizeof line, "%c %c %-2u %s%s", marker, kind, (unsigned)(index + 1),
 				entry->name, entry->kind == ENTRY_FOLDER ? "]" : "");
-			xsdk_text_draw(72, 150 + row * 26, 1, index == state->selected ? 0xFF63D471 : 0xFFFFFFFF, line);
+			xsdk_text_draw(340, 150 + row * 26, 1, index == state->selected ? 0xFF63D471 : 0xFFFFFFFF, line);
 		}
 	}
-	const bool playing = __atomic_load_n(&state->audio.playing, __ATOMIC_ACQUIRE);
 	const bool paused = __atomic_load_n(&state->audio.paused, __ATOMIC_ACQUIRE);
 	const char *playback = !playing ? "READY" : (paused ? "PAUSED" : "PLAYING MP3");
-	xsdk_text_draw(48, height - 94, 1, 0xFFB8C0C8, state->message);
+	xsdk_text_draw(92, height - 94, 1, 0xFFB8C0C8, state->message);
 	xsdk_text_draw(48, height - 66, 1, playing ? 0xFF63D471 : 0xFFB8C0C8, playback);
-	xsdk_text_draw(48, height - 38, 1, 0xFF7F8B96, "A: play/pause  B: stop/back  D-pad: browse  Left/Right: drive");
+	xsdk_text_draw(92, height - 66, 1, 0xFFB8C0C8, "NOW PLAYING");
+	xsdk_text_draw(820, height - 66, 1, 0xFFB8C0C8, "PREV   PLAY/PAUSE   NEXT");
+	xsdk_text_draw(48, height - 38, 1, 0xFF7F8B96, "A: play  B: back  LB/RB: focus  Start: pause");
 	if (guide_open)
 		xsdk_text_draw(48, 142, 1, 0xFF7F8B96, "GUIDE OPEN - AUDIO CONTINUES IN TITLE");
 }
@@ -583,11 +680,21 @@ static void handle_input(struct app_state *state, const INPUT_STATE *input, uint
 		switch_root(state, -1);
 	if ((pressed & INPUT_GAMEPAD_DPAD_RIGHT) != 0)
 		switch_root(state, 1);
+	if ((pressed & INPUT_GAMEPAD_LEFT_SHOULDER) != 0)
+		state->focus = 0;
+	if ((pressed & INPUT_GAMEPAD_RIGHT_SHOULDER) != 0)
+		state->focus = 1;
+	if ((pressed & INPUT_GAMEPAD_START) != 0)
+		audio_toggle_pause(&state->audio);
+	if ((pressed & INPUT_GAMEPAD_X) != 0)
+		move_selection(state, 1);
+	if ((pressed & INPUT_GAMEPAD_Y) != 0)
+		move_selection(state, -1);
 	if ((pressed & INPUT_GAMEPAD_A) != 0)
 		(void)enter_selected(state);
 }
 
-static void run(uint32_t width, uint32_t height, struct app_state *state)
+static void run(struct ui_renderer *ui, uint32_t width, uint32_t height, struct app_state *state)
 {
 	while (state->running) {
 		INPUT_STATE input = { 0 };
@@ -603,7 +710,7 @@ static void run(uint32_t width, uint32_t height, struct app_state *state)
 			xsdk_log_write("xmusic360: present begin failed: 0x%08X", (unsigned)status);
 			break;
 		}
-		draw_screen(width, height, state);
+			draw_screen(ui, width, height, state);
 		xsdk_gpu_resolve(address, width, height, 0xFF101418);
 		xsdk_present_end();
 	}
@@ -629,13 +736,17 @@ int main(void)
 		xsdk_gpu_close();
 		return 1;
 	}
+	struct ui_renderer ui;
+	if (!ui_init(&ui))
+		xsdk_log_write("xmusic360: continuing with text-only UI");
 	struct app_state state = { .running = true };
 	find_initial_directory(&state);
 	if (!audio_init(&state.audio))
 		set_message(&state, "Audio unavailable; browser still ready");
-	run(width, height, &state);
+	run(&ui, width, height, &state);
 	audio_close(&state.audio);
 	xsdk_present_close();
+	ui_close(&ui);
 	xsdk_text_close();
 	status = xsdk_gpu_close();
 	xsdk_log_write("xmusic360: stopped with status 0x%08X", (unsigned)status);
