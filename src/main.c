@@ -652,62 +652,132 @@ static void switch_root(struct app_state *state, int32_t delta)
 	(void)load_directory(state, ROOTS[next], true);
 }
 
-static void draw_screen(struct ui_renderer *ui, uint32_t width, uint32_t height, const struct app_state *state)
+static void draw_screen(struct ui_renderer *ui, uint32_t width, uint32_t height,
+const struct app_state *state)
 {
-	// XAM owns the Guide surface. This is only a title UI hint; it never pauses
-	// or stops the audio feeder, and it does not attempt to draw into the Guide.
-	const bool guide_open = xsdk_system_ui_open();
-	const bool playing = __atomic_load_n(&state->audio.playing, __ATOMIC_ACQUIRE);
-	xsdk_gpu_set_target(width, height);
-	if (ui->vertices != NULL) {
-	ui_rect(ui, 0, 0, 300, 640, 0.07f, 0.07f, 0.08f, 1.0f, width, height);
-	ui_rect(ui, 300, 0, 980, 60, 0.095f, 0.095f, 0.105f, 1.0f, width, height);
-	ui_rect(ui, 0, 640, 1280, 80, 0.095f, 0.095f, 0.105f, 1.0f, width, height);
-	ui_rect(ui, 332, 14, 430, 32, 0.14f, 0.14f, 0.15f, 1.0f, width, height);
-	ui_rect(ui, 48, 130, 4, 32, 0.39f, 0.83f, 0.44f, 1.0f, width, height);
-	ui_rect(ui, 338, 604, 740, 6, 0.18f, 0.18f, 0.19f, 1.0f, width, height);
-	ui_rect(ui, 338, 604, playing ? 260 : 0, 6, 0.39f, 0.83f, 0.44f, 1.0f, width, height);
-	ui_rect(ui, 24, 654, 56, 52, 0.16f, 0.16f, 0.17f, 1.0f, width, height);
-	}
-	xsdk_text_draw(48, 30, 2, 0xFF63D471, "XMUSIC 360");
-	xsdk_text_draw(48, 82, 1, 0xFFB8C0C8, "HOME");
-	xsdk_text_draw(48, 122, 1, 0xFFB8C0C8, "LIBRARY");
-	xsdk_text_draw(48, 162, 1, 0xFFB8C0C8, "PLAYLISTS");
-	xsdk_text_draw(48, 222, 1, 0xFF7F8B96, "FOLDERS");
-	xsdk_text_draw(48, 252, 1, 0xFFB8C0C8, "hdd:/Music");
-	xsdk_text_draw(48, 282, 1, 0xFFB8C0C8, "usb:/Music");
-	xsdk_text_draw(48, 312, 1, 0xFFB8C0C8, "usb0:/");
-	xsdk_text_draw(48, 352, 1, 0xFF7F8B96, "LOCAL FILES");
-	xsdk_text_draw(332, 22, 1, 0xFF7F8B96, "Search");
-	xsdk_text_draw(1100, 22, 1, 0xFFB8C0C8, "XMusic 360");
-	xsdk_text_draw(340, 82, 1, 0xFFB8C0C8, "LIBRARY");
-	xsdk_text_draw(340, 112, 1, 0xFF7F8B96, state->current_path);
-	if (state->entry_count == 0) {
-		xsdk_text_draw(340, 220, 1, 0xFFFFFFFF, "No folders or MP3/WAV files found.");
-		xsdk_text_draw(340, 258, 1, 0xFFB8C0C8, "USB paths checked; see the XMusic log for errno values.");
-	} else {
-		for (uint32_t row = 0; row < VISIBLE_ROWS; ++row) {
-			const uint32_t index = state->scroll + row;
-			if (index >= state->entry_count)
-				break;
-			char line[104];
-			const struct browser_entry *entry = &state->entries[index];
-			const char marker = index == state->selected ? '>' : ' ';
-			const char kind = entry->kind == ENTRY_FOLDER ? '[' : ' ';
-			(void)snprintf(line, sizeof line, "%c %c %-2u %s%s", marker, kind, (unsigned)(index + 1),
-				entry->name, entry->kind == ENTRY_FOLDER ? "]" : "");
-			xsdk_text_draw(340, 150 + row * 26, 1, index == state->selected ? 0xFF63D471 : 0xFFFFFFFF, line);
-		}
-	}
-	const bool paused = __atomic_load_n(&state->audio.paused, __ATOMIC_ACQUIRE);
-	const char *playback = !playing ? "READY" : (paused ? "PAUSED" : "PLAYING MP3");
-	xsdk_text_draw(92, height - 94, 1, 0xFFB8C0C8, state->message);
-	xsdk_text_draw(48, height - 66, 1, playing ? 0xFF63D471 : 0xFFB8C0C8, playback);
-	xsdk_text_draw(92, height - 66, 1, 0xFFB8C0C8, "NOW PLAYING");
-	xsdk_text_draw(820, height - 66, 1, 0xFFB8C0C8, "PREV   PLAY/PAUSE   NEXT");
-	xsdk_text_draw(48, height - 38, 1, 0xFF7F8B96, "A: play  B: back  LB/RB: focus  Start: pause");
-	if (guide_open)
-		xsdk_text_draw(48, 142, 1, 0xFF7F8B96, "GUIDE OPEN - AUDIO CONTINUES IN TITLE");
+// XAM owns the Guide surface. This title UI only shows a hint; it never
+// pauses or stops audio and never attempts to draw into the Guide.
+const bool guide_open = xsdk_system_ui_open();
+const bool playing = __atomic_load_n(&state->audio.playing, __ATOMIC_ACQUIRE);
+const bool paused = __atomic_load_n(&state->audio.paused, __ATOMIC_ACQUIRE);
+const uint32_t sidebar_width = width > 900 ? 286 : 232;
+const uint32_t header_height = 70;
+const uint32_t player_height = 96;
+const uint32_t content_left = sidebar_width + 34;
+const uint32_t content_right = width > 80 ? width - 34 : width;
+const uint32_t content_width = content_right > content_left ? content_right - content_left : 1;
+const uint32_t player_top = height > player_height ? height - player_height : 0;
+
+xsdk_gpu_set_target(width, height);
+if (ui->vertices != NULL) {
+ui_rect(ui, 0, 0, (float)width, (float)height, 0.035f, 0.035f, 0.04f, 1.0f, width, height);
+ui_rect(ui, 0, 0, (float)sidebar_width, (float)height, 0.018f, 0.018f, 0.02f, 1.0f, width, height);
+ui_rect(ui, (float)sidebar_width, 0, (float)(width - sidebar_width), (float)header_height,
+0.055f, 0.055f, 0.06f, 1.0f, width, height);
+ui_rect(ui, 0, (float)player_top, (float)width, (float)player_height,
+0.055f, 0.055f, 0.06f, 1.0f, width, height);
+ui_rect(ui, (float)sidebar_width, (float)header_height, 1, (float)(player_top - header_height),
+0.12f, 0.12f, 0.13f, 1.0f, width, height);
+
+// Reference-inspired library cards, drawn with original XMusic 360 colors.
+const uint32_t card_y = 144;
+const uint32_t card_gap = 14;
+const uint32_t card_width = content_width > 330 ? (content_width - card_gap * 2) / 3 : content_width;
+ui_rect(ui, (float)content_left, (float)card_y, (float)card_width, 58,
+0.08f, 0.13f, 0.09f, 1.0f, width, height);
+if (content_width > card_width + card_gap) {
+ui_rect(ui, (float)(content_left + card_width + card_gap), (float)card_y,
+(float)card_width, 58, 0.07f, 0.09f, 0.14f, 1.0f, width, height);
+ui_rect(ui, (float)(content_left + (card_width + card_gap) * 2), (float)card_y,
+(float)card_width, 58, 0.13f, 0.09f, 0.07f, 1.0f, width, height);
+}
+
+const uint32_t list_top = 254;
+for (uint32_t row = 0; row < VISIBLE_ROWS; ++row) {
+const uint32_t index = state->scroll + row;
+if (index >= state->entry_count)
+break;
+if (index == state->selected) {
+ui_rect(ui, (float)content_left - 10, (float)(list_top + row * 25 - 4),
+(float)content_width + 20, 25, 0.08f, 0.20f, 0.11f, 1.0f, width, height);
+ui_rect(ui, (float)content_left - 10, (float)(list_top + row * 25 - 4),
+4, 25, 0.39f, 0.83f, 0.44f, 1.0f, width, height);
+}
+}
+ui_rect(ui, (float)content_left, 228, (float)content_width, 1,
+0.16f, 0.16f, 0.17f, 1.0f, width, height);
+
+// Persistent player bar and a simple original cover placeholder.
+ui_rect(ui, 24, (float)player_top + 18, 58, 58, 0.12f, 0.20f, 0.14f, 1.0f, width, height);
+ui_rect(ui, (float)(width / 2 - 20), (float)player_top + 17, 40, 40,
+0.92f, 0.92f, 0.92f, 1.0f, width, height);
+ui_rect(ui, (float)(width / 2 - 1), (float)player_top + 27, 3, 20,
+0.04f, 0.04f, 0.04f, 1.0f, width, height);
+ui_rect(ui, (float)content_left, (float)player_top + 78, (float)content_width, 4,
+0.17f, 0.17f, 0.18f, 1.0f, width, height);
+ui_rect(ui, (float)content_left, (float)player_top + 78,
+playing ? (float)(content_width / 3) : 0, 4, 0.39f, 0.83f, 0.44f, 1.0f, width, height);
+}
+
+// Sidebar / brand.
+xsdk_text_draw(28, 25, 2, 0xFF63D471, "XMUSIC 360");
+xsdk_text_draw(28, 76, 1, 0xFF7F8B96, "YOUR LIBRARY");
+xsdk_text_draw(36, 108, 1, 0xFFFFFFFF, "HOME");
+xsdk_text_draw(36, 140, 1, 0xFF63D471, "LIBRARY");
+xsdk_text_draw(36, 172, 1, 0xFFB8C0C8, "PLAYLISTS");
+xsdk_text_draw(28, 220, 1, 0xFF7F8B96, "LOCAL FOLDERS");
+xsdk_text_draw(36, 252, 1, 0xFFB8C0C8, "hdd:/Music");
+xsdk_text_draw(36, 282, 1, 0xFFB8C0C8, "usb:/Music");
+xsdk_text_draw(36, 312, 1, 0xFFB8C0C8, "usb0:/  usb1:/  usb2:/");
+xsdk_text_draw(28, 358, 1, 0xFF7F8B96, "CONTROLS");
+xsdk_text_draw(36, 390, 1, 0xFFB8C0C8, "A    Open / Play");
+xsdk_text_draw(36, 420, 1, 0xFFB8C0C8, "B    Back / Stop");
+xsdk_text_draw(36, 450, 1, 0xFFB8C0C8, "D-PAD  Navigate");
+
+// Header and main library area.
+xsdk_text_draw(content_left, 23, 1, 0xFFB8C0C8, "LOCAL MUSIC");
+xsdk_text_draw(width > 500 ? width - 170 : content_left, 23, 1, 0xFF7F8B96, "OFFLINE MODE");
+xsdk_text_draw(content_left, 84, 2, 0xFFFFFFFF, "Your Library");
+xsdk_text_draw(content_left, 116, 1, 0xFF7F8B96, state->current_path);
+xsdk_text_draw(content_left + 12, 158, 1, 0xFF63D471, "ALL TRACKS");
+xsdk_text_draw(content_left + 12, 180, 1, 0xFFB8C0C8, "Browse local audio");
+if (content_width > 330) {
+xsdk_text_draw(content_left + card_width + card_gap + 12, 158, 1, 0xFF7DB7FF, "SOURCES");
+xsdk_text_draw(content_left + card_width + card_gap + 12, 180, 1, 0xFFB8C0C8, "HDD + USB");
+xsdk_text_draw(content_left + (card_width + card_gap) * 2 + 12, 158, 1, 0xFFF0B36B, "FORMAT");
+xsdk_text_draw(content_left + (card_width + card_gap) * 2 + 12, 180, 1, 0xFFB8C0C8, "MP3 + WAV");
+}
+xsdk_text_draw(content_left, 218, 1, 0xFF7F8B96, "TRACK");
+xsdk_text_draw(content_right > 180 ? content_right - 160 : content_left + 120, 218, 1, 0xFF7F8B96, "TYPE");
+if (state->entry_count == 0) {
+xsdk_text_draw(content_left, 282, 1, 0xFFFFFFFF, "No folders or MP3/WAV files found.");
+xsdk_text_draw(content_left, 314, 1, 0xFFB8C0C8, "Connect a drive or create a local Music folder.");
+} else {
+for (uint32_t row = 0; row < VISIBLE_ROWS; ++row) {
+const uint32_t index = state->scroll + row;
+if (index >= state->entry_count)
+break;
+char line[104];
+const struct browser_entry *entry = &state->entries[index];
+(void)snprintf(line, sizeof line, "%s%s", entry->kind == ENTRY_FOLDER ? "[FOLDER] " : "        ", entry->name);
+xsdk_text_draw(content_left, 254 + row * 25, 1,
+index == state->selected ? 0xFFFFFFFF : 0xFFB8C0C8, line);
+xsdk_text_draw(content_right > 180 ? content_right - 160 : content_left + 120,
+254 + row * 25, 1, index == state->selected ? 0xFF63D471 : 0xFF7F8B96,
+entry->kind == ENTRY_FOLDER ? "FOLDER" : "AUDIO");
+}
+}
+
+// Player bar text and title status.
+const char *playback = !playing ? "READY" : (paused ? "PAUSED" :
+(is_wav_file(state->audio.requested_path) ? "PLAYING WAV" : "PLAYING MP3"));
+xsdk_text_draw(94, player_top + 30, 1, playing ? 0xFF63D471 : 0xFFFFFFFF, playback);
+xsdk_text_draw(94, player_top + 54, 1, 0xFF7F8B96,
+playing ? state->audio.requested_path : "Select a track to start playback");
+xsdk_text_draw(width / 2 - 72, player_top + 65, 1, 0xFFB8C0C8, "PREV   PLAY/PAUSE   NEXT");
+xsdk_text_draw(24, player_top + 8, 1, 0xFF7F8B96, state->message);
+if (guide_open)
+xsdk_text_draw(24, 500, 1, 0xFF7F8B96, "GUIDE OPEN - AUDIO CONTINUES IN TITLE");
 }
 
 static bool read_any_controller(INPUT_STATE *input, uint32_t *slot)
