@@ -664,9 +664,11 @@ const uint32_t sidebar_width = width > 900 ? 286 : 232;
 const uint32_t header_height = 70;
 const uint32_t player_height = 96;
 const uint32_t content_left = sidebar_width + 34;
-const uint32_t content_right = width > 80 ? width - 34 : width;
-const uint32_t content_width = content_right > content_left ? content_right - content_left : 1;
-const uint32_t player_top = height > player_height ? height - player_height : 0;
+	const uint32_t content_right = width > 80 ? width - 34 : width;
+	const uint32_t content_width = content_right > content_left ? content_right - content_left : 1;
+	const uint32_t player_top = height > player_height ? height - player_height : 0;
+	const uint32_t card_gap = 14;
+	const uint32_t card_width = content_width > 330 ? (content_width - card_gap * 2) / 3 : content_width;
 
 xsdk_gpu_set_target(width, height);
 if (ui->vertices != NULL) {
@@ -679,10 +681,8 @@ ui_rect(ui, 0, (float)player_top, (float)width, (float)player_height,
 ui_rect(ui, (float)sidebar_width, (float)header_height, 1, (float)(player_top - header_height),
 0.12f, 0.12f, 0.13f, 1.0f, width, height);
 
-// Reference-inspired library cards, drawn with original XMusic 360 colors.
-const uint32_t card_y = 144;
-const uint32_t card_gap = 14;
-const uint32_t card_width = content_width > 330 ? (content_width - card_gap * 2) / 3 : content_width;
+		// Reference-inspired library cards, drawn with original XMusic 360 colors.
+		const uint32_t card_y = 144;
 ui_rect(ui, (float)content_left, (float)card_y, (float)card_width, 58,
 0.08f, 0.13f, 0.09f, 1.0f, width, height);
 if (content_width > card_width + card_gap) {
