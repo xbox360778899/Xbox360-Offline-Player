@@ -14,6 +14,7 @@
 #include "xsdk/present.h"
 #include "xsdk/shader.h"
 #include "xsdk/splash.h"
+#include "xsdk/texture.h"
 #include "xsdk/text.h"
 #include "xsdk/thread.h"
 #include "xsdk/xam.h"
@@ -37,7 +38,7 @@
 #define FEEDER_STACK_BYTES (64 * 1024)
 #define MP3_INPUT_BYTES 16384
 #define RESAMPLE_BUFFER_SAMPLES 4096
-#define UI_VERTEX_FLOATS 6
+#define UI_VERTEX_FLOATS 8
 #define UI_RECT_VERTEX_COUNT 6
 #define UI_RECT_BYTES (UI_VERTEX_FLOATS * UI_RECT_VERTEX_COUNT * sizeof(float))
 
@@ -81,13 +82,80 @@ static struct audio_work audio_work;
 struct ui_renderer {
 	XsdkShader vertex;
 	XsdkShader pixel;
+	XsdkTexture white_texture;
+	XsdkTexture logo_texture;
+	XsdkSamplerState sampler;
+	bool logo_loaded;
 	volatile uint32_t *vertices;
 };
 
 static const XsdkVertexElement ui_layout[] = {
 	{ .usage = XSDK_USAGE_POSITION, .format = XSDK_VERTEX_FLOAT2, .offset_bytes = 0 },
 	{ .usage = XSDK_USAGE_COLOR, .format = XSDK_VERTEX_FLOAT4, .offset_bytes = 8 },
+	{ .usage = XSDK_USAGE_TEXCOORD, .format = XSDK_VERTEX_FLOAT2, .offset_bytes = 24 },
 };
+
+static uint32_t ui_logo_pixels[256 * 256];
+
+static void ui_close(struct ui_renderer *ui);
+
+static uint16_t read_le16(const uint8_t *data)
+{
+	return (uint16_t)data[0] | (uint16_t)data[1] << 8;
+}
+
+static uint32_t read_le32(const uint8_t *data)
+{
+	return (uint32_t)data[0] | (uint32_t)data[1] << 8 |
+		(uint32_t)data[2] << 16 | (uint32_t)data[3] << 24;
+}
+
+static int32_t read_le32_signed(const uint8_t *data)
+{
+	return (int32_t)read_le32(data);
+}
+
+static bool load_logo_bmp(void)
+{
+	static const char *const paths[] = {
+		"game:\\assets\\spotify_logo_256.bmp",
+		"hdd:/Music/assets/spotify_logo_256.bmp",
+		"usb:/assets/spotify_logo_256.bmp",
+		"assets/spotify_logo_256.bmp",
+	};
+	static uint8_t row[256 * 3 + 4];
+	for (uint32_t path_index = 0; path_index < sizeof paths / sizeof paths[0]; ++path_index) {
+		FILE *file = fopen(paths[path_index], "rb");
+		if (file == NULL)
+			continue;
+		uint8_t header[54];
+		const bool header_ok = fread(header, 1, sizeof header, file) == sizeof header &&
+			header[0] == 'B' && header[1] == 'M' && read_le32(header + 10) == 54 &&
+			read_le32(header + 14) == 40 && read_le32_signed(header + 18) == 256 &&
+			read_le32_signed(header + 22) == 256 && read_le16(header + 26) == 1 &&
+			read_le16(header + 28) == 24 && read_le32(header + 30) == 0;
+		if (!header_ok) {
+			fclose(file);
+			continue;
+		}
+		bool ok = true;
+		for (int32_t y = 255; y >= 0 && ok; --y) {
+			if (fread(row, 1, sizeof row, file) != sizeof row) {
+				ok = false;
+				break;
+			}
+			for (uint32_t x = 0; x < 256; ++x) {
+				const uint8_t *const pixel = row + x * 3;
+				ui_logo_pixels[(uint32_t)y * 256 + x] = 0xFF000000U |
+					((uint32_t)pixel[2] << 16) | ((uint32_t)pixel[1] << 8) | pixel[0];
+			}
+		}
+		fclose(file);
+		if (ok)
+			return true;
+	}
+	return false;
+}
 
 static bool ui_init(struct ui_renderer *ui)
 {
@@ -111,6 +179,35 @@ static bool ui_init(struct ui_renderer *ui)
 		xsdk_shader_free(&ui->vertex);
 		return false;
 	}
+	static const uint32_t white = 0xFFFFFFFFU;
+	status = xsdk_texture_create(&ui->white_texture, XSDK_FORMAT_A8R8G8B8, 1, 1, 1, true);
+	if (NT_SUCCESS(status)) {
+		xsdk_texture_upload(&ui->white_texture, 0, &white, sizeof white);
+		xsdk_gpu_invalidate(ui->white_texture.address, ui->white_texture.size_bytes);
+	}
+	if (NT_SUCCESS(status)) {
+		const XsdkSampler sampler = {
+			.mag_filter = XSDK_FILTER_LINEAR, .min_filter = XSDK_FILTER_LINEAR,
+			.mip_filter = XSDK_FILTER_POINT, .address_u = XSDK_ADDRESS_CLAMP,
+			.address_v = XSDK_ADDRESS_CLAMP,
+		};
+		xsdk_texture_sampler_state(&ui->sampler, &sampler);
+		ui->logo_loaded = load_logo_bmp();
+		if (ui->logo_loaded) {
+			status = xsdk_texture_create(&ui->logo_texture, XSDK_FORMAT_A8R8G8B8, 256, 256, 1, true);
+			if (NT_SUCCESS(status)) {
+				xsdk_texture_upload(&ui->logo_texture, 0, ui_logo_pixels, 256 * sizeof(uint32_t));
+				xsdk_gpu_invalidate(ui->logo_texture.address, ui->logo_texture.size_bytes);
+			} else {
+				ui->logo_loaded = false;
+			}
+		}
+	}
+	if (!NT_SUCCESS(status)) {
+		xsdk_log_write("xmusic360: UI texture setup failed: 0x%08X", (unsigned)status);
+		ui_close(ui);
+		return false;
+	}
 	return true;
 }
 
@@ -118,6 +215,10 @@ static void ui_close(struct ui_renderer *ui)
 {
 	if (ui->vertices != NULL)
 		xsdk_gpu_free(ui->vertices);
+	if (ui->logo_loaded)
+		xsdk_texture_free(&ui->logo_texture);
+	if (ui->white_texture.texels != NULL)
+		xsdk_texture_free(&ui->white_texture);
 	xsdk_shader_free(&ui->pixel);
 	xsdk_shader_free(&ui->vertex);
 	memset(ui, 0, sizeof *ui);
@@ -131,9 +232,9 @@ static void ui_rect(struct ui_renderer *ui, float x, float y, float width, float
 	const float top = 1.0f - y * 2.0f / (float)screen_height;
 	const float bottom = 1.0f - (y + height) * 2.0f / (float)screen_height;
 	const float vertices[UI_RECT_VERTEX_COUNT][UI_VERTEX_FLOATS] = {
-		{ left, top, red, green, blue, alpha }, { right, top, red, green, blue, alpha },
-		{ left, bottom, red, green, blue, alpha }, { right, top, red, green, blue, alpha },
-		{ right, bottom, red, green, blue, alpha }, { left, bottom, red, green, blue, alpha },
+			{ left, top, red, green, blue, alpha, 0.0f, 0.0f }, { right, top, red, green, blue, alpha, 1.0f, 0.0f },
+			{ left, bottom, red, green, blue, alpha, 0.0f, 1.0f }, { right, top, red, green, blue, alpha, 1.0f, 0.0f },
+			{ right, bottom, red, green, blue, alpha, 1.0f, 1.0f }, { left, bottom, red, green, blue, alpha, 0.0f, 1.0f },
 	};
 	uint32_t words[UI_RECT_BYTES / sizeof(uint32_t)];
 	memcpy(words, vertices, sizeof vertices);
@@ -143,6 +244,34 @@ static void ui_rect(struct ui_renderer *ui, float x, float y, float width, float
 	xsdk_gpu_set_shaders(&ui->vertex, &ui->pixel);
 	xsdk_built_shader_set_literals(&ui_vert);
 	xsdk_built_shader_set_literals(&ui_frag);
+	xsdk_gpu_set_texture(UI_FRAG_SAMPLER_0_0, &ui->white_texture, &ui->sampler);
+	xsdk_gpu_set_vertices(0, xsdk_gpu_address(ui->vertices), UI_RECT_BYTES);
+	xsdk_gpu_draw(XSDK_PRIMITIVE_TRIANGLE_LIST, UI_RECT_VERTEX_COUNT);
+}
+
+static void ui_image(struct ui_renderer *ui, float x, float y, float width, float height,
+	uint32_t screen_width, uint32_t screen_height)
+{
+	if (!ui->logo_loaded)
+		return;
+	const float left = x * 2.0f / (float)screen_width - 1.0f;
+	const float right = (x + width) * 2.0f / (float)screen_width - 1.0f;
+	const float top = 1.0f - y * 2.0f / (float)screen_height;
+	const float bottom = 1.0f - (y + height) * 2.0f / (float)screen_height;
+	const float vertices[UI_RECT_VERTEX_COUNT][UI_VERTEX_FLOATS] = {
+		{ left, top, 1.0f, 1.0f, 1.0f, 1.0f, 0.0f, 0.0f }, { right, top, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 0.0f },
+		{ left, bottom, 1.0f, 1.0f, 1.0f, 1.0f, 0.0f, 1.0f }, { right, top, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 0.0f },
+		{ right, bottom, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f }, { left, bottom, 1.0f, 1.0f, 1.0f, 1.0f, 0.0f, 1.0f },
+	};
+	uint32_t words[UI_RECT_BYTES / sizeof(uint32_t)];
+	memcpy(words, vertices, sizeof vertices);
+	for (uint32_t i = 0; i < sizeof words / sizeof words[0]; ++i)
+		ui->vertices[i] = words[i];
+	xsdk_gpu_invalidate(xsdk_gpu_address(ui->vertices), UI_RECT_BYTES);
+	xsdk_gpu_set_shaders(&ui->vertex, &ui->pixel);
+	xsdk_built_shader_set_literals(&ui_vert);
+	xsdk_built_shader_set_literals(&ui_frag);
+	xsdk_gpu_set_texture(UI_FRAG_SAMPLER_0_0, &ui->logo_texture, &ui->sampler);
 	xsdk_gpu_set_vertices(0, xsdk_gpu_address(ui->vertices), UI_RECT_BYTES);
 	xsdk_gpu_draw(XSDK_PRIMITIVE_TRIANGLE_LIST, UI_RECT_VERTEX_COUNT);
 }
@@ -717,10 +846,11 @@ ui_rect(ui, (float)content_left, (float)player_top + 78, (float)content_width, 4
 0.17f, 0.17f, 0.18f, 1.0f, width, height);
 ui_rect(ui, (float)content_left, (float)player_top + 78,
 playing ? (float)(content_width / 3) : 0, 4, 0.39f, 0.83f, 0.44f, 1.0f, width, height);
-}
+	}
 
-// Sidebar / brand.
-xsdk_text_draw(28, 25, 2, 0xFF63D471, "XMUSIC 360");
+	// Sidebar / brand.
+	ui_image(ui, 24, 18, 48, 48, width, height);
+	xsdk_text_draw(84, 25, 2, 0xFF63D471, "SPOTIFY");
 xsdk_text_draw(28, 76, 1, 0xFF7F8B96, "YOUR LIBRARY");
 xsdk_text_draw(36, 108, 1, 0xFFFFFFFF, "HOME");
 xsdk_text_draw(36, 140, 1, 0xFF63D471, "LIBRARY");
