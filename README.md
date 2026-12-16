@@ -6,9 +6,9 @@ The project is intentionally independent and does not use Spotify's name, logo, 
 
 ## Current milestone
 
-The initial UI is a dark, green-accented XMusic 360 browser. It scans `hdd:/Music` and, when no tracks are found there, `usb:/Music` for `.mp3` and `.wav` files. D-pad Up/Down moves through the list, A selects a track placeholder, and Back exits the title cleanly.
+The current UI is a dark, green-accented XMusic 360 browser. It scans the supported HDD and USB paths for `.mp3` and `.wav` files. D-pad navigation selects folders and tracks, A starts or pauses the selected track, and Back exits the title cleanly.
 
-Audio decoding and playback are not claimed as complete yet. They will be added as a separate milestone after selecting and validating a decoder that produces Xbox 360 big-endian 48 kHz PCM for the verified XSDK audio queue. This avoids shipping a UI that falsely reports playback.
+MP3 playback uses the pinned minimp3 decoder. WAV playback now uses the pinned public-domain/MIT-0 `dr_wav` single-header decoder. Both paths convert signed PCM to the verified XSDK 48 kHz, six-channel audio queue with a one-frame-ahead limit. WAV files with one or two channels are supported; unsupported or malformed files stop cleanly and are logged. Console playback verification is still pending.
 
 ## Build
 
@@ -19,10 +19,10 @@ The console should have a `hdd:/Music` directory or a supported USB music direct
 ## Roadmap
 
 1. Verify the initial XEX on real hardware and record console logs.
-2. Add a tested MP3 decoder and XSDK audio feeder with correct PowerPC byte-order handling.
-3. Add play/pause, seek, track metadata, and a small playback queue.
-4. Add AAC/OGG/FLAC only after each decoder is independently tested on the console.
-5. Add artwork and playlists from local files without adding network dependencies.
+2. Add and console-test additional decoders one at a time: FLAC, then OGG.
+3. Add local cover art, then MP3 metadata and the XMusic 360 player theme.
+4. Add JPEG/PNG decoding and optional online artwork lookup only after offline artwork works.
+5. Add AAC/M4A only after selecting a suitable decoder; GPL-licensed code requires approval first.
 
 ## License
 

@@ -20,6 +20,8 @@
 
 #define MINIMP3_IMPLEMENTATION
 #include "../third_party/minimp3/minimp3.h"
+#define DR_WAV_IMPLEMENTATION
+#include "../third_party/dr_wav/dr_wav.h"
 #include "xmusic360_shaders.h"
 
 #define SPLASH_MS 1200
@@ -65,6 +67,7 @@ struct audio_player {
 // small, while minimp3 state plus compressed/decoded/resampling buffers are not.
 struct audio_work {
 	mp3dec_t decoder;
+	drwav wav;
 	uint8_t compressed[MP3_INPUT_BYTES];
 	int16_t decoded[MINIMP3_MAX_SAMPLES_PER_FRAME];
 	int16_t source_left[RESAMPLE_BUFFER_SAMPLES];
@@ -164,6 +167,12 @@ static bool is_audio_file(const char *name)
 	if (dot == NULL)
 		return false;
 	return strcasecmp(dot, ".mp3") == 0 || strcasecmp(dot, ".wav") == 0;
+}
+
+static bool is_wav_file(const char *name)
+{
+	const char *dot = strrchr(name, '.');
+	return dot != NULL && strcasecmp(dot, ".wav") == 0;
 }
 
 static void set_message(struct app_state *state, const char *message)
@@ -351,6 +360,7 @@ static uint32_t audio_feed(void *context)
 	struct audio_player *player = context;
 	uint32_t seen_generation = 0;
 	FILE *file = NULL;
+	bool wav_open = false;
 	mp3dec_frame_info_t info;
 	int compressed_bytes = 0;
 	bool end_of_file = false;
@@ -368,6 +378,10 @@ static uint32_t audio_feed(void *context)
 		if (generation != seen_generation) {
 			if (file != NULL)
 				fclose(file);
+			if (wav_open) {
+				drwav_uninit(&work->wav);
+				wav_open = false;
+			}
 			file = NULL;
 			compressed_bytes = 0;
 			end_of_file = false;
@@ -377,16 +391,68 @@ static uint32_t audio_feed(void *context)
 			mp3dec_init(&work->decoder);
 			seen_generation = generation;
 			if (__atomic_load_n(&player->has_file, __ATOMIC_ACQUIRE)) {
-				file = fopen(player->requested_path, "rb");
-				if (file == NULL)
-					xsdk_log_write("xmusic360: fopen failed for %s errno=%d", player->requested_path, errno);
-				else
-					xsdk_log_write("xmusic360: decoding %s", player->requested_path);
-			}
+				if (is_wav_file(player->requested_path)) {
+						wav_open = drwav_init_file(&work->wav, player->requested_path, NULL);
+						if (!wav_open) {
+							xsdk_log_write("xmusic360: dr_wav open failed for %s", player->requested_path);
+						} else if (work->wav.channels < 1 || work->wav.channels > 2 ||
+							work->wav.sampleRate == 0) {
+							xsdk_log_write("xmusic360: unsupported WAV channels=%u rate=%u",
+								(unsigned)work->wav.channels, (unsigned)work->wav.sampleRate);
+							drwav_uninit(&work->wav);
+							wav_open = false;
+						}
+						if (wav_open)
+							xsdk_log_write("xmusic360: decoding WAV %s rate=%u channels=%u",
+								player->requested_path, (unsigned)work->wav.sampleRate,
+								(unsigned)work->wav.channels);
+				} else {
+						file = fopen(player->requested_path, "rb");
+						if (file == NULL)
+							xsdk_log_write("xmusic360: fopen failed for %s errno=%d", player->requested_path, errno);
+						else
+							xsdk_log_write("xmusic360: decoding %s", player->requested_path);
+					}
+				}
 		}
-		if (file == NULL || __atomic_load_n(&player->paused, __ATOMIC_ACQUIRE) ||
+		if ((file == NULL && !wav_open) || __atomic_load_n(&player->paused, __ATOMIC_ACQUIRE) ||
 			!__atomic_load_n(&player->has_file, __ATOMIC_ACQUIRE)) {
 			(void)xsdk_thread_sleep(10);
+			continue;
+		}
+		if (wav_open) {
+			const uint32_t available = RESAMPLE_BUFFER_SAMPLES - source_count;
+			const uint32_t frames_to_read = available < MINIMP3_MAX_SAMPLES_PER_FRAME / 2 ?
+				available : MINIMP3_MAX_SAMPLES_PER_FRAME / 2;
+				const drwav_uint64 frames_read = drwav_read_pcm_frames_s16(&work->wav,
+					frames_to_read, work->decoded);
+				if (frames_read == 0) {
+					drwav_uninit(&work->wav);
+					wav_open = false;
+					__atomic_store_n(&player->has_file, false, __ATOMIC_RELEASE);
+					__atomic_store_n(&player->playing, false, __ATOMIC_RELEASE);
+					continue;
+				}
+				if (frames_read > frames_to_read) {
+					xsdk_log_write("xmusic360: invalid WAV decode frame count=%llu",
+						(unsigned long long)frames_read);
+					drwav_uninit(&work->wav);
+					wav_open = false;
+					__atomic_store_n(&player->has_file, false, __ATOMIC_RELEASE);
+					__atomic_store_n(&player->playing, false, __ATOMIC_RELEASE);
+					continue;
+				}
+				source_step = (double)work->wav.sampleRate / (double)XSDK_AUDIO_RATE_HZ;
+				for (drwav_uint64 i = 0; i < frames_read; ++i) {
+					const uint32_t index = source_count + (uint32_t)i;
+					const int16_t left = work->decoded[i * work->wav.channels];
+					work->source_left[index] = left;
+					work->source_right[index] = work->wav.channels == 2 ?
+						work->decoded[i * 2 + 1] : left;
+				}
+				source_count += (uint32_t)frames_read;
+				(void)resample_and_queue(player, work->source_left, work->source_right, &source_count,
+					&source_position, source_step, work->output, &output_count);
 			continue;
 		}
 		while (compressed_bytes < (int)sizeof work->compressed && !end_of_file) {
@@ -457,6 +523,8 @@ static uint32_t audio_feed(void *context)
 	}
 	if (file != NULL)
 		fclose(file);
+	if (wav_open)
+		drwav_uninit(&work->wav);
 	return 0;
 }
 
@@ -529,20 +597,20 @@ static bool enter_selected(struct app_state *state)
 		set_message(state, "Path is too long");
 		return false;
 	}
-	if (entry->kind == ENTRY_FOLDER)
-		return load_directory(state, next_path, false);
-	if (strcasecmp(strrchr(entry->name, '.') != NULL ? strrchr(entry->name, '.') : "", ".mp3") != 0) {
-		set_message(state, "WAV listing only; MP3 playback required");
-		return false;
+		if (entry->kind == ENTRY_FOLDER)
+			return load_directory(state, next_path, false);
+		if (!is_audio_file(entry->name)) {
+			set_message(state, "Unsupported audio format");
+			return false;
 	}
 	if (__atomic_load_n(&state->audio.has_file, __ATOMIC_ACQUIRE) &&
 		strcmp(state->audio.requested_path, next_path) == 0) {
 		audio_toggle_pause(&state->audio);
 		set_message(state, __atomic_load_n(&state->audio.paused, __ATOMIC_ACQUIRE) ? "Paused" : "Playing");
-	} else {
-		audio_start(&state->audio, next_path);
-		set_message(state, "Playing selected MP3");
-	}
+		} else {
+			audio_start(&state->audio, next_path);
+			set_message(state, is_wav_file(entry->name) ? "Playing selected WAV" : "Playing selected MP3");
+		}
 	return true;
 }
 
